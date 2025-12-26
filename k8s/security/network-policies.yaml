@@ -1,0 +1,236 @@
+# =============================================================================
+# Network Policies - Zero Trust Security Model
+# =============================================================================
+# SRE/Security Principles Applied:
+# - Default deny all traffic (Zero Trust)
+# - Explicit allow rules for required communication paths
+# - Namespace isolation
+# - Pod-to-pod traffic restriction
+# =============================================================================
+
+---
+# =============================================================================
+# Default Deny All Traffic in App Namespace
+# =============================================================================
+# This policy blocks all ingress and egress traffic by default.
+# Specific policies below will allow required traffic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: app
+  labels:
+    policy-type: default
+    security-level: strict
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# =============================================================================
+# Flask API Ingress Policy
+# =============================================================================
+# Allows:
+# - Traffic from other Flask API pods (internal communication)
+# - Traffic from monitoring namespace (Prometheus scraping)
+# - Traffic from ingress controllers
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flask-api-ingress
+  namespace: app
+  labels:
+    app: flask-api
+    policy-type: ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: flask-api
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow from monitoring namespace (Prometheus)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 5000
+    
+    # Allow from kube-system (ingress controllers, health checks)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 5000
+    
+    # Allow from same namespace (internal API calls)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: flask-api
+      ports:
+        - protocol: TCP
+          port: 5000
+    
+    # Allow from any source within the cluster on NodePort
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 5000
+
+---
+# =============================================================================
+# Flask API Egress Policy
+# =============================================================================
+# Allows:
+# - Outbound to Redis only (database access)
+# - DNS resolution (kube-dns)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flask-api-egress
+  namespace: app
+  labels:
+    app: flask-api
+    policy-type: egress
+spec:
+  podSelector:
+    matchLabels:
+      app: flask-api
+  policyTypes:
+    - Egress
+  egress:
+    # Allow to Redis
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# =============================================================================
+# Redis Ingress Policy
+# =============================================================================
+# Allows:
+# - Inbound connections ONLY from Flask API pods
+# - Prometheus scraping on metrics port
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-ingress
+  namespace: app
+  labels:
+    app: redis
+    policy-type: ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow from Flask API only
+    - from:
+        - podSelector:
+            matchLabels:
+              app: flask-api
+      ports:
+        - protocol: TCP
+          port: 6379
+    
+    # Allow Prometheus to scrape metrics
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9121
+
+---
+# =============================================================================
+# Redis Egress Policy
+# =============================================================================
+# Redis should not need to initiate outbound connections,
+# except for DNS resolution
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-egress
+  namespace: app
+  labels:
+    app: redis
+    policy-type: egress
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+    - Egress
+  egress:
+    # Allow DNS resolution only
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# =============================================================================
+# Monitoring Namespace - Allow Prometheus Scraping
+# =============================================================================
+# This policy should be applied to the monitoring namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scrape
+  namespace: monitoring
+  labels:
+    policy-type: egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  policyTypes:
+    - Egress
+  egress:
+    # Allow to app namespace for scraping
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: app
+      ports:
+        - protocol: TCP
+          port: 5000
+        - protocol: TCP
+          port: 9121
+    
+    # Allow DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53

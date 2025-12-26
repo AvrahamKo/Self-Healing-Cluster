@@ -1,0 +1,24 @@
+# =============================================================================
+# Kustomization - Application Deployment
+# =============================================================================
+# Deploy everything with: kubectl apply -k k8s/
+# =============================================================================
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: app
+
+resources:
+  - base/namespace.yaml
+  - base/flask-api-deployment.yaml
+  - base/redis-deployment.yaml
+  - security/network-policies.yaml
+  - security/pod-security.yaml
+
+commonLabels:
+  project: devsecops-cluster
+  managed-by: kustomize
+
+commonAnnotations:
+  devsecops.io/version: "1.0.0"

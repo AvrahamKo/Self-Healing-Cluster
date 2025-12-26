@@ -1,0 +1,31 @@
+# =============================================================================
+# Self-Healing DevSecOps Cluster - Variable Overrides
+# =============================================================================
+# Copy this file to terraform.tfvars and customize as needed.
+# =============================================================================
+
+# Cluster settings
+cluster_name  = "devsecops-cluster"
+server_count  = 1
+agent_count   = 2
+environment   = "dev"
+
+# Port mappings (change if conflicts with existing services)
+api_port          = 6550
+ingress_http_port = 8080
+ingress_https_port = 8443
+grafana_port      = 3000
+prometheus_port   = 9090
+
+# Namespace names
+app_namespace        = "app"
+monitoring_namespace = "monitoring"
+
+# Resource quotas
+default_cpu_limit      = "500m"
+default_memory_limit   = "256Mi"
+namespace_cpu_quota    = "4"
+namespace_memory_quota = "4Gi"
+
+# Security
+enable_network_policies = true

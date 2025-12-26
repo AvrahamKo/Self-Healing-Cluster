@@ -1,0 +1,97 @@
+# =============================================================================
+# Namespace Configuration with Resource Controls
+# =============================================================================
+# Implements SRE best practices:
+# - Resource quotas to prevent runaway consumption
+# - LimitRanges for default container limits
+# - Labels for observability and policy selection
+# =============================================================================
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+  labels:
+    name: app
+    environment: dev
+    managed-by: terraform
+    # Enable Prometheus scraping
+    prometheus.io/scrape: "true"
+  annotations:
+    # Documentation
+    description: "Main application namespace for Flask API and Redis"
+    owner: "sre-team"
+
+---
+# =============================================================================
+# Resource Quota - Prevents Resource Exhaustion
+# =============================================================================
+# SRE Principle: Protect shared resources by setting hard limits
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: app-resource-quota
+  namespace: app
+  labels:
+    managed-by: kubernetes
+spec:
+  hard:
+    # Compute resources
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    
+    # Object counts - prevent resource explosion
+    pods: "20"
+    services: "10"
+    secrets: "20"
+    configmaps: "20"
+    persistentvolumeclaims: "5"
+    
+    # Replica sets and deployments
+    count/deployments.apps: "10"
+    count/replicasets.apps: "20"
+
+---
+# =============================================================================
+# Limit Range - Default Resource Constraints
+# =============================================================================
+# SRE Principle: Ensure every container has resource boundaries
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: app-limit-range
+  namespace: app
+  labels:
+    managed-by: kubernetes
+spec:
+  limits:
+    # Container-level limits
+    - type: Container
+      default:
+        cpu: "500m"
+        memory: "256Mi"
+      defaultRequest:
+        cpu: "100m"
+        memory: "128Mi"
+      min:
+        cpu: "50m"
+        memory: "64Mi"
+      max:
+        cpu: "2"
+        memory: "1Gi"
+    
+    # Pod-level limits
+    - type: Pod
+      max:
+        cpu: "4"
+        memory: "2Gi"
+    
+    # PVC storage limits
+    - type: PersistentVolumeClaim
+      min:
+        storage: "100Mi"
+      max:
+        storage: "10Gi"

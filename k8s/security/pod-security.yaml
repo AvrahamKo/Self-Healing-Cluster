@@ -1,0 +1,123 @@
+# =============================================================================
+# Pod Security Standards Configuration
+# =============================================================================
+# Implements Kubernetes Pod Security Standards (PSS) for defense in depth
+# Reference: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+# =============================================================================
+
+---
+# =============================================================================
+# Namespace Labels for Pod Security Admission
+# =============================================================================
+# Apply these labels to enforce security standards at the namespace level
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+  labels:
+    # Pod Security Standards enforcement
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+
+---
+# =============================================================================
+# Role-Based Access Control (RBAC) for Flask API
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: flask-api-role
+  namespace: app
+rules:
+  # Minimal permissions - read-only access to own configmaps
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["flask-api-config"]
+    verbs: ["get"]
+  # Allow reading own secrets if needed
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["flask-api-secrets"]
+    verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flask-api-rolebinding
+  namespace: app
+subjects:
+  - kind: ServiceAccount
+    name: flask-api-sa
+    namespace: app
+roleRef:
+  kind: Role
+  name: flask-api-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# =============================================================================
+# RBAC for Redis
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: redis-role
+  namespace: app
+rules:
+  # Minimal permissions
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["redis-config"]
+    verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: redis-rolebinding
+  namespace: app
+subjects:
+  - kind: ServiceAccount
+    name: redis-sa
+    namespace: app
+roleRef:
+  kind: Role
+  name: redis-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# =============================================================================
+# Pod Disruption Budget - Ensure High Availability
+# =============================================================================
+# SRE Principle: Prevent complete service outage during maintenance
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: flask-api-pdb
+  namespace: app
+  labels:
+    app: flask-api
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: flask-api
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: redis-pdb
+  namespace: app
+  labels:
+    app: redis
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: redis

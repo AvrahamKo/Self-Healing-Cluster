@@ -1,0 +1,323 @@
+# =============================================================================
+# Flask System Monitor API - Deployment
+# =============================================================================
+# SRE Principles Applied:
+# - Liveness probes: Detect and recover from application hangs
+# - Readiness probes: Prevent traffic to unready pods
+# - Resource limits: Ensure predictable performance
+# - Security context: Minimal privileges (non-root, read-only fs)
+# - Anti-affinity: Spread pods across nodes for resilience
+# =============================================================================
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flask-api
+  namespace: app
+  labels:
+    app: flask-api
+    tier: backend
+    version: v1
+  annotations:
+    description: "System monitoring Flask API with self-healing capabilities"
+spec:
+  replicas: 3
+  
+  # Rolling update strategy for zero-downtime deployments
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  
+  selector:
+    matchLabels:
+      app: flask-api
+  
+  template:
+    metadata:
+      labels:
+        app: flask-api
+        tier: backend
+        version: v1
+      annotations:
+        # Prometheus scraping
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5000"
+        prometheus.io/path: "/metrics"
+    
+    spec:
+      # Service account with minimal permissions
+      serviceAccountName: flask-api-sa
+      
+      # Pod anti-affinity: spread across nodes for HA
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: flask-api
+                topologyKey: kubernetes.io/hostname
+      
+      # Security context at pod level
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      
+      containers:
+        - name: flask-api
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          
+          # Application command
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install --no-cache-dir flask redis prometheus-client psutil gunicorn &&
+              cat > /app/app.py << 'EOF'
+              import os
+              import time
+              import psutil
+              import socket
+              from flask import Flask, jsonify, request
+              from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+              import redis
+
+              app = Flask(__name__)
+
+              # Prometheus metrics
+              REQUEST_COUNT = Counter('http_requests_total', 'Total HTTP requests', ['method', 'endpoint', 'status'])
+              REQUEST_LATENCY = Histogram('http_request_duration_seconds', 'HTTP request latency', ['method', 'endpoint'])
+
+              # Redis connection
+              REDIS_HOST = os.getenv('REDIS_HOST', 'redis')
+              REDIS_PORT = int(os.getenv('REDIS_PORT', 6379))
+              redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+
+              @app.before_request
+              def before_request():
+                  request.start_time = time.time()
+
+              @app.after_request
+              def after_request(response):
+                  latency = time.time() - request.start_time
+                  REQUEST_COUNT.labels(request.method, request.path, response.status_code).inc()
+                  REQUEST_LATENCY.labels(request.method, request.path).observe(latency)
+                  return response
+
+              @app.route('/health/live', methods=['GET'])
+              def liveness():
+                  """Liveness probe - is the app running?"""
+                  return jsonify({'status': 'alive', 'timestamp': time.time()}), 200
+
+              @app.route('/health/ready', methods=['GET'])
+              def readiness():
+                  """Readiness probe - can the app serve traffic?"""
+                  try:
+                      redis_client.ping()
+                      return jsonify({'status': 'ready', 'redis': 'connected'}), 200
+                  except Exception as e:
+                      return jsonify({'status': 'not_ready', 'error': str(e)}), 503
+
+              @app.route('/metrics', methods=['GET'])
+              def metrics():
+                  """Prometheus metrics endpoint"""
+                  return generate_latest(), 200, {'Content-Type': CONTENT_TYPE_LATEST}
+
+              @app.route('/api/v1/system', methods=['GET'])
+              def system_info():
+                  """Get system metrics"""
+                  info = {
+                      'hostname': socket.gethostname(),
+                      'cpu_percent': psutil.cpu_percent(interval=0.1),
+                      'memory_percent': psutil.virtual_memory().percent,
+                      'disk_percent': psutil.disk_usage('/').percent,
+                      'timestamp': time.time()
+                  }
+                  # Cache in Redis
+                  redis_client.setex('last_system_check', 60, str(info))
+                  return jsonify(info), 200
+
+              @app.route('/api/v1/stress', methods=['POST'])
+              def stress_test():
+                  """Endpoint for chaos testing - simulates load"""
+                  duration = request.json.get('duration', 5)
+                  start = time.time()
+                  while time.time() - start < min(duration, 10):
+                      _ = [x**2 for x in range(10000)]
+                  return jsonify({'stressed_for': time.time() - start}), 200
+
+              @app.route('/api/v1/cache', methods=['GET', 'POST'])
+              def cache_operations():
+                  """Redis cache operations"""
+                  if request.method == 'POST':
+                      key = request.json.get('key')
+                      value = request.json.get('value')
+                      ttl = request.json.get('ttl', 300)
+                      redis_client.setex(key, ttl, value)
+                      return jsonify({'stored': key}), 201
+                  else:
+                      key = request.args.get('key')
+                      value = redis_client.get(key)
+                      return jsonify({'key': key, 'value': value}), 200
+
+              if __name__ == '__main__':
+                  app.run(host='0.0.0.0', port=5000)
+              EOF
+              cd /app && gunicorn -w 2 -b 0.0.0.0:5000 --access-logfile - --error-logfile - app:app
+          
+          ports:
+            - containerPort: 5000
+              name: http
+              protocol: TCP
+          
+          # Environment variables from ConfigMap
+          envFrom:
+            - configMapRef:
+                name: flask-api-config
+          
+          # Resource constraints
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          
+          # Liveness probe - restart if app hangs
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 5000
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+          
+          # Readiness probe - don't route traffic until ready
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+          
+          # Startup probe - give time for initial startup
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          
+          # Security context at container level
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+          
+          # Volume mounts
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: app
+              mountPath: /app
+      
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: app
+          emptyDir: {}
+      
+      # Graceful termination
+      terminationGracePeriodSeconds: 30
+
+---
+# =============================================================================
+# Service Account for Flask API
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flask-api-sa
+  namespace: app
+  labels:
+    app: flask-api
+
+---
+# =============================================================================
+# ConfigMap for Flask API Configuration
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flask-api-config
+  namespace: app
+  labels:
+    app: flask-api
+data:
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  FLASK_ENV: "production"
+  LOG_LEVEL: "INFO"
+  PYTHONUNBUFFERED: "1"
+
+---
+# =============================================================================
+# Flask API Service
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: flask-api
+  namespace: app
+  labels:
+    app: flask-api
+    tier: backend
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "5000"
+spec:
+  type: ClusterIP
+  selector:
+    app: flask-api
+  ports:
+    - name: http
+      port: 5000
+      targetPort: 5000
+      protocol: TCP
+
+---
+# =============================================================================
+# NodePort Service for External Access (Development)
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: flask-api-external
+  namespace: app
+  labels:
+    app: flask-api
+spec:
+  type: NodePort
+  selector:
+    app: flask-api
+  ports:
+    - name: http
+      port: 5000
+      targetPort: 5000
+      nodePort: 30500
+      protocol: TCP

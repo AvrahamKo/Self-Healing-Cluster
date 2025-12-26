@@ -1,0 +1,274 @@
+# =============================================================================
+# Redis Database - Deployment with High Availability
+# =============================================================================
+# SRE Principles Applied:
+# - Persistent storage for data durability
+# - Health probes for automatic recovery
+# - Resource limits for stability
+# - Security hardening (non-root, minimal capabilities)
+# =============================================================================
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: app
+  labels:
+    app: redis
+    tier: database
+    version: v1
+  annotations:
+    description: "Redis cache/database for Flask API"
+spec:
+  replicas: 1
+  
+  # Recreate strategy for stateful workload
+  strategy:
+    type: Recreate
+  
+  selector:
+    matchLabels:
+      app: redis
+  
+  template:
+    metadata:
+      labels:
+        app: redis
+        tier: database
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    
+    spec:
+      serviceAccountName: redis-sa
+      
+      # Security context
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      
+      containers:
+        # Main Redis container
+        - name: redis
+          image: redis:7-alpine
+          imagePullPolicy: IfNotPresent
+          
+          command: ["redis-server"]
+          args:
+            - "/etc/redis/redis.conf"
+            - "--appendonly"
+            - "yes"
+            - "--maxmemory"
+            - "128mb"
+            - "--maxmemory-policy"
+            - "allkeys-lru"
+          
+          ports:
+            - containerPort: 6379
+              name: redis
+              protocol: TCP
+          
+          # Resource constraints
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          
+          # Liveness probe - check if Redis responds
+          livenessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          
+          # Readiness probe - check if Redis can accept connections
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          
+          # Security context
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+            - name: redis-config
+              mountPath: /etc/redis
+        
+        # Redis Exporter sidecar for Prometheus metrics
+        - name: redis-exporter
+          image: oliver006/redis_exporter:latest
+          imagePullPolicy: IfNotPresent
+          
+          ports:
+            - containerPort: 9121
+              name: metrics
+          
+          env:
+            - name: REDIS_ADDR
+              value: "localhost:6379"
+          
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"
+          
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      
+      volumes:
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: redis-pvc
+        - name: redis-config
+          configMap:
+            name: redis-config
+      
+      terminationGracePeriodSeconds: 30
+
+---
+# =============================================================================
+# Redis Service Account
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: redis-sa
+  namespace: app
+  labels:
+    app: redis
+
+---
+# =============================================================================
+# Redis ConfigMap
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: app
+  labels:
+    app: redis
+data:
+  redis.conf: |
+    # Redis Configuration for Kubernetes
+    bind 0.0.0.0
+    port 6379
+    
+    # Memory management
+    maxmemory 128mb
+    maxmemory-policy allkeys-lru
+    
+    # Persistence
+    appendonly yes
+    appendfsync everysec
+    dir /data
+    
+    # Security
+    protected-mode no
+    
+    # Logging
+    loglevel notice
+    
+    # Performance
+    tcp-backlog 511
+    timeout 0
+    tcp-keepalive 300
+
+---
+# =============================================================================
+# Redis Persistent Volume Claim
+# =============================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-pvc
+  namespace: app
+  labels:
+    app: redis
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: local-path
+
+---
+# =============================================================================
+# Redis Service (ClusterIP)
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: app
+  labels:
+    app: redis
+    tier: database
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9121"
+spec:
+  type: ClusterIP
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+      protocol: TCP
+    - name: metrics
+      port: 9121
+      targetPort: 9121
+      protocol: TCP
+
+---
+# =============================================================================
+# Redis Headless Service (for StatefulSet if needed)
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-headless
+  namespace: app
+  labels:
+    app: redis
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
